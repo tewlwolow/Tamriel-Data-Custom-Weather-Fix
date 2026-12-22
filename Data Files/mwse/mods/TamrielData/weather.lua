@@ -535,6 +535,7 @@ end
 ---@param customWeather tes3weather
 ---@param isNext boolean
 local function fixParticlesOnLoad(customWeather, isNext)
+	if 1 == 1 then return end
 	local controller = customWeather.controller
 
 	if not isNext then
@@ -563,6 +564,20 @@ local function changeWeather(weather, replacement)
 		changeWeatherPrecipitation(weather, replacement.particles)
 	elseif replacement.clouds then
 		changeWeatherStormClouds(weather, replacement.clouds)
+	end
+	local WtC = tes3.worldController.weatherController
+	if not WtC then return end
+
+	if WtC.nextWeather then
+		local t = WtC.transitionScalar
+		WtC:switchTransition(WtC.nextWeather.index)
+		WtC.transitionScalar = t
+	else
+		WtC:switchImmediate(WtC.currentWeather.index)
+	end
+
+	if tes3.player then
+		WtC:updateVisuals()
 	end
 end
 
