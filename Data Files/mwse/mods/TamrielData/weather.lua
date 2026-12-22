@@ -50,7 +50,7 @@ local containers = {
 		particleRadius = 0,
 		isSnow = false,
 		newParticle = "",
-		-- False here so our copymissing logic can run ok
+		-- These are populated from the weather controller when defaults are captured.
 		precipitationFallSpeed = false,
 		snowFallSpeedScale = false,
 	},
@@ -81,13 +81,10 @@ local defaults = {
 		sky = containers.sky,
 		clouds = false,
 		sound = containers.sound,
-		particles =
-			function(params)
-				local c = table.copy(containers.particles)
-				c.isSnow = true
-				c.newParticle = defaultSnowMesh
-				return c
-			end,
+		particles = {
+			isSnow = true,
+			newParticle = defaultSnowMesh,
+		},
 	},
 }
 
@@ -109,36 +106,62 @@ local function getMGEDefaults(i)
 	}
 end
 
+-- Resolved vanilla defaults are kept separately from the templates above.
+-- This prevents one weather's capture from mutating another weather's template.
+local savedDefaults = {}
+
 local function saveDefaults(weatherIndex)
+	if savedDefaults[weatherIndex] then
+		return savedDefaults[weatherIndex]
+	end
+
 	local WtC = tes3.worldController.weatherController
-	if not WtC then return end
+	if not WtC then return nil end
 
-	local default = defaults[weatherIndex]
+	local template = defaults[weatherIndex]
+	local weather = WtC.weathers[weatherIndex + 1]
+	if not template or not weather then return nil end
 
-	if default then
-		-- I will forever hate this table
-		local weather = WtC.weathers[weatherIndex + 1]
-		for k, v in pairs(default) do
-			if isTable(v) then
-				for kk, _ in pairs(v) do
-					if weather[kk] then
-						default[k][kk] = weather[kk]
-					end
-				end
-			elseif isFunction(v) then
-				default[k] = default[k]({ weather = weather })
-			else
-				if weather[k] then
-					default[k] = weather[k]
+	local saved = {}
+
+	for key, value in pairs(template) do
+		if isTable(value) then
+			-- Every resolved group gets its own table; never mutate shared templates.
+			local group = table.copy(value)
+			for field in pairs(group) do
+				local weatherValue = weather[field]
+				if weatherValue ~= nil then
+					group[field] = weatherValue
 				end
 			end
+
+			if key == "particles" then
+				local controllerDefaults = getControllerDefaults(WtC)
+				for field, controllerValue in pairs(controllerDefaults) do
+					if group[field] == false or group[field] == nil then
+						group[field] = controllerValue
+					end
+				end
+			end
+
+			saved[key] = group
+		elseif isFunction(value) then
+			saved[key] = value({ weather = weather })
+		else
+			local weatherValue = weather[key]
+			if weatherValue ~= nil then
+				saved[key] = weatherValue
+			else
+				saved[key] = value
+			end
 		end
-		if default.particles then
-			table.copymissing(default.particles(), getControllerDefaults(WtC))
-		end
-		local x = getMGEDefaults()
-		table.copymissing(default, getMGEDefaults(weather.index))
 	end
+
+	-- MGE settings are captured alongside the vanilla weather settings.
+	table.copymissing(saved, getMGEDefaults(weather.index))
+
+	savedDefaults[weatherIndex] = saved
+	return saved
 end
 
 -- Custom Weather Settings
@@ -565,7 +588,7 @@ function this.manageWeathers(e)
 
 	if extCell.region then
 		local weatherIndex = nextWeather and nextWeather.index or weather.index
-		saveDefaults(weatherIndex)
+		local vanillaDefaults = saveDefaults(weatherIndex) or defaults[weatherIndex]
 		if weather.name == "Snow" or (nextWeather and nextWeather.name == "Snow") then
 			if extCell.region.id == "Othreleth Woods Region" or extCell.region.id == "Thirr Valley Region" or extCell.region.id == "Aanthirin Region" or extCell.region.id == "Shipal-Shin Region" then -- Regions that either are OW or border it without (currently) bordering a region with normal snow (like VM)
 				if weather.name == "Snow" then                                                                                                                                                 -- This setup is kind of stupid, but I just didn't want for the region checks above to be present in two different places
@@ -583,9 +606,9 @@ function this.manageWeathers(e)
 				changeWeather(weather, othrelethSporefall)
 			else
 				if weather.name == "Snow" then
-					changeWeather(weather, defaults[weatherIndex])
+					changeWeather(weather, vanillaDefaults)
 				else
-					changeWeather(nextWeather, defaults[weatherIndex])
+					changeWeather(nextWeather, vanillaDefaults)
 				end
 			end
 		elseif weather.name == "Ashstorm" or (nextWeather and nextWeather.name == "Ashstorm") then
@@ -605,9 +628,9 @@ function this.manageWeathers(e)
 				end
 			else
 				if weather.name == "Ashstorm" then
-					changeWeather(weather, defaults[weatherIndex])
+					changeWeather(weather, vanillaDefaults)
 				else
-					changeWeather(nextWeather, defaults[weatherIndex])
+					changeWeather(nextWeather, vanillaDefaults)
 				end
 			end
 		end
@@ -645,7 +668,10 @@ function this.changeStormOrigin(e)
 		weather = e.to
 	end
 
-	if weather and weather.index == tes3.weather.ash or weather.index == tes3.weather.blight then
+	if weather and (
+			weather.index == tes3.weather.ash
+			or weather.index == tes3.weather.blight
+		) then
 		for _, v in pairs(region_storm_origins) do
 			local regionID, xCoord, yCoord, yUpperLimit, yLowerLimit = unpack(v, 1, 5)
 
