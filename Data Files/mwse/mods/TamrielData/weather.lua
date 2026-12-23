@@ -192,7 +192,7 @@ local othrelethSporefallColors = {
 
 	sundiscSunsetColor = tes3vector3.new(0.87450987100601, 0.87450987100601, 0.87450987100601),
 }
-local othrelethSporefallSky = { cloudsMaxPercent = 1, cloudsSpeed = 1, cloudTexture = "Textures\\tx_sky_foggy.dds" }
+local othrelethSporefallSky = { cloudsMaxPercent = 1, cloudsSpeed = 1, cloudTexture = "Textures\\Tx_Sky_Othreleth.dds" }
 local othrelethSporefallParticles = {
 	maxParticles = 1000,
 	particleEntranceSpeed = 6,
@@ -284,7 +284,7 @@ local tropicalStormColors = {
 
 	sundiscSunsetColor = tes3vector3.new(0.50196081399918, 0.50196081399918, 0.50196081399918),
 }
-local tropicalStormSky = { cloudsMaxPercent = 1, cloudsSpeed = 10, cloudTexture = "Textures\\tx_sky_ashstorm.tga" }
+local tropicalStormSky = { cloudsMaxPercent = 1, cloudsSpeed = 10, cloudTexture = "Textures\\Tx_Sky_Tropical.dds" }
 local tropicalStormStormClouds = { stormRootIndex = 1, mesh = "td\\td_tropical_cloud.nif" }
 local tropicalStormSound = "T_SndEnv_TropicalStorm"
 local tropicalStorm = {
