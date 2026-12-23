@@ -92,6 +92,22 @@ local defaults = {
 local function isTable(t) return type(t) == "table" end
 local function isFunction(f) return type(f) == "function" end
 
+local function copyWeatherValue(value)
+	if type(value) == "number" then
+		return value
+	end
+
+	local success, r, g, b = pcall(function()
+		return value.r, value.g, value.b
+	end)
+
+	if success and r ~= nil and g ~= nil and b ~= nil then
+		return tes3vector3.new(r, g, b)
+	end
+
+	return value
+end
+
 local function getControllerDefaults(controller)
 	return {
 		precipitationFallSpeed = controller.precipitationFallSpeed,
@@ -107,8 +123,12 @@ local function getMGEDefaults(i)
 end
 
 -- Resolved vanilla defaults are kept separately from the templates above.
--- This prevents one weather's capture from mutating another weather's template.
 local savedDefaults = {}
+
+-- Tracks the custom profile applied to each weather record, including the
+-- region for which it was applied. A profile is specific to a weather/region
+-- pair, not merely to a weather index.
+local modifiedWeathers = {}
 
 local function saveDefaults(weatherIndex)
 	if savedDefaults[weatherIndex] then
@@ -126,17 +146,20 @@ local function saveDefaults(weatherIndex)
 
 	for key, value in pairs(template) do
 		if isTable(value) then
-			-- Every resolved group gets its own table; never mutate shared templates.
 			local group = table.copy(value)
+
 			for field in pairs(group) do
 				local weatherValue = weather[field]
 				if weatherValue ~= nil then
-					group[field] = weatherValue
+					-- Colour vectors must be copied. Otherwise, changing their
+					-- components later also changes the saved vanilla values.
+					group[field] = copyWeatherValue(weatherValue)
 				end
 			end
 
 			if key == "particles" then
 				local controllerDefaults = getControllerDefaults(WtC)
+
 				for field, controllerValue in pairs(controllerDefaults) do
 					if group[field] == false or group[field] == nil then
 						group[field] = controllerValue
@@ -361,6 +384,31 @@ end
 
 ---@param weather tes3weather
 ---@param colorTable table
+local function weatherColorsMatch(weather, colorTable)
+	if not weather or not colorTable then
+		return false
+	end
+
+	local tolerance = 0.00001
+
+	for field, target in pairs(colorTable) do
+		local current = weather[field]
+		if not current or not target
+			or current.r == nil or current.g == nil or current.b == nil
+			or target.r == nil or target.g == nil or target.b == nil then
+			return false
+		end
+
+		if math.abs(current.r - target.r) > tolerance
+			or math.abs(current.g - target.g) > tolerance
+			or math.abs(current.b - target.b) > tolerance then
+			return false
+		end
+	end
+
+	return true
+end
+
 local function changeWeatherColors(weather, colorTable)
 	weather.ambientSunriseColor.r = colorTable.ambientSunriseColor.r
 	weather.ambientSunriseColor.g = colorTable.ambientSunriseColor.g
@@ -554,17 +602,22 @@ end
 
 ---@param weather tes3weather
 ---@param replacement table
-local function changeWeather(weather, replacement)
+---@param isRestoring boolean
+local function changeWeather(weather, replacement, isRestoring)
+	if not weather or not replacement then return end
+
 	changeWeatherFog(weather, replacement.fog, replacement.fogMGE)
 	changeWeatherWind(weather, replacement.wind, replacement.windMGE)
 	changeWeatherColors(weather, replacement.colors)
 	changeWeatherSky(weather, replacement.sky)
 	changeWeatherSound(weather, replacement.sound)
+
 	if replacement.particles then
 		changeWeatherPrecipitation(weather, replacement.particles)
 	elseif replacement.clouds then
 		changeWeatherStormClouds(weather, replacement.clouds)
 	end
+
 	local WtC = tes3.worldController.weatherController
 	if not WtC then return end
 
@@ -581,10 +634,69 @@ local function changeWeather(weather, replacement)
 	end
 end
 
+-- Restores a weather only if this script previously applied a custom profile.
+local function restoreWeather(weather)
+	if not weather then return end
+
+	local weatherIndex = weather.index
+	if not modifiedWeathers[weatherIndex] then
+		return
+	end
+
+	local replacement = savedDefaults[weatherIndex]
+	if not replacement then
+		return
+	end
+
+	-- Clear the marker before changing the weather so restoration cannot
+	-- accidentally be treated as another custom modification.
+	modifiedWeathers[weatherIndex] = nil
+	changeWeather(weather, replacement, true)
+end
+
+-- Returns the custom profile applicable to a particular weather and cell.
+-- Keeping these conditions in one place ensures restoration uses the exact
+-- inverse of the original custom-weather selection rules.
+local function getCustomWeatherReplacement(weather, extCell)
+	if not weather or not extCell or not extCell.region then
+		return nil
+	end
+
+	local regionID = extCell.region.id
+
+	if weather.name == "Snow" then
+		if regionID == "Othreleth Woods Region"
+			or regionID == "Thirr Valley Region"
+			or regionID == "Aanthirin Region"
+			or regionID == "Shipal-Shin Region" then
+			return othrelethSporefall
+		elseif regionID == "Armun Ashlands Region" and extCell.gridX > -11 then
+			return othrelethSporefall
+		end
+	elseif weather.name == "Ashstorm" then
+		if regionID == "Shipal-Shin Region" then
+			return shipalSandstorm
+		elseif (regionID == "Othreleth Woods Region" or regionID == "Thirr Valley Region")
+			and extCell.gridY < -39 then
+			return shipalSandstorm
+		elseif regionID == "Abecean Sea Region"
+			or regionID == "Stirk Isle Region"
+			or regionID == "Gold Coast Region"
+			or regionID == "Gilded Hills Region"
+			or regionID == "Dasek Marsh Region"
+			or regionID == "Kvetchi Pass Region"
+			or regionID == "Colovian Highlands Region" then
+			return tropicalStorm
+		end
+	end
+
+	return nil
+end
+
 ---@param e weatherChangedImmediateEventData
 function this.manageWeathers(e)
 	if e.cell and not e.cell.isOrBehavesAsExterior then
-		return -- Don't bother with anything below if the player is entering a normal interior cell
+		return
 	end
 
 	local weather
@@ -592,63 +704,81 @@ function this.manageWeathers(e)
 
 	if not e.to then
 		weather = tes3.getCurrentWeather()
-		if weather.controller.nextWeather then
+		if weather and weather.controller and weather.controller.nextWeather then
 			nextWeather = weather.controller.nextWeather
 		end
 	else
 		weather = e.to
 	end
 
-	local extCell = common.getExteriorCell(tes3.player.cell) -- Should be more reliable than getRegion
+	local extCell = common.getExteriorCell(tes3.player.cell)
 
-	if extCell.region then
-		local weatherIndex = nextWeather and nextWeather.index or weather.index
-		local vanillaDefaults = saveDefaults(weatherIndex) or defaults[weatherIndex]
-		if weather.name == "Snow" or (nextWeather and nextWeather.name == "Snow") then
-			if extCell.region.id == "Othreleth Woods Region" or extCell.region.id == "Thirr Valley Region" or extCell.region.id == "Aanthirin Region" or extCell.region.id == "Shipal-Shin Region" then -- Regions that either are OW or border it without (currently) bordering a region with normal snow (like VM)
-				if weather.name == "Snow" then                                                                                                                                                 -- This setup is kind of stupid, but I just didn't want for the region checks above to be present in two different places
-					changeWeather(weather, othrelethSporefall)
-					if not e.to and not e.previousCell then
-						fixParticlesOnLoad(weather, false)
-					end
-				else -- Exists to change the next weather if the player loads a game where the weather should be changing to the spore storm
-					changeWeather(nextWeather, othrelethSporefall)
-					if not e.to and not e.previousCell then
-						fixParticlesOnLoad(nextWeather, true)
-					end
-				end
-			elseif extCell.region.id == "Armun Ashlands Region" and extCell.gridX > -11 then -- This is a very temporary solution for weather transitions that will work until the WBM release; MWSE will need actual support for custom weathers in order for transitions to work at that point
-				changeWeather(weather, othrelethSporefall)
-			else
-				if weather.name == "Snow" then
-					changeWeather(weather, vanillaDefaults)
-				else
-					changeWeather(nextWeather, vanillaDefaults)
-				end
+	-- Select the weather that the original logic would have modified.
+	-- This is important during transitions: the weather being transitioned
+	-- to may be Snow/Ashstorm even when the current weather is something else.
+	local candidate
+
+	if weather and weather.name == "Snow" then
+		candidate = weather
+	elseif nextWeather and nextWeather.name == "Snow" then
+		candidate = nextWeather
+	elseif weather and weather.name == "Ashstorm" then
+		candidate = weather
+	elseif nextWeather and nextWeather.name == "Ashstorm" then
+		candidate = nextWeather
+	end
+
+	if not candidate then
+		return
+	end
+
+	local replacement = getCustomWeatherReplacement(candidate, extCell)
+
+	if replacement then
+		-- Capture vanilla settings before the first custom modification.
+		local vanillaDefaults = saveDefaults(candidate.index)
+		if not vanillaDefaults then
+			return
+		end
+
+		-- The applied-state marker is specific to this weather/region pair.
+		-- Even when the same pair is still active, check the actual colour
+		-- values: another mod may have overwritten them since our last apply.
+		local applied = modifiedWeathers[candidate.index]
+		local sameWeatherRegionPair = applied
+			and applied.weatherName == candidate.name
+			and applied.regionID == extCell.region.id
+			and applied.replacement == replacement
+
+		if not sameWeatherRegionPair then
+			changeWeather(candidate, replacement)
+			modifiedWeathers[candidate.index] = {
+				weatherName = candidate.name,
+				regionID = extCell.region.id,
+				replacement = replacement,
+			}
+
+			if candidate.name == "Snow"
+				and replacement == othrelethSporefall
+				and not e.to
+				and not e.previousCell then
+				fixParticlesOnLoad(candidate, candidate ~= weather)
 			end
-		elseif weather.name == "Ashstorm" or (nextWeather and nextWeather.name == "Ashstorm") then
-			if extCell.region.id == "Shipal-Shin Region" then
-				if weather.name == "Ashstorm" then
-					changeWeather(weather, shipalSandstorm)
-				else
-					changeWeather(nextWeather, shipalSandstorm)
-				end
-			elseif (extCell.region.id == "Othreleth Woods Region" or extCell.region.id == "Thirr Valley Region") and extCell.gridY < -39 then -- Another temporary solution for weather transitions
-				changeWeather(weather, shipalSandstorm)
-			elseif extCell.region.id == "Abecean Sea Region" or extCell.region.id == "Stirk Isle Region" or extCell.region.id == "Gold Coast Region" or extCell.region.id == "Gilded Hills Region" or extCell.region.id == "Dasek Marsh Region" or extCell.region.id == "Kvetchi Pass Region" or extCell.region.id == "Colovian Highlands Region" then
-				if weather.name == "Ashstorm" then
-					changeWeather(weather, tropicalStorm)
-				else
-					changeWeather(nextWeather, tropicalStorm)
-				end
-			else
-				if weather.name == "Ashstorm" then
-					changeWeather(weather, vanillaDefaults)
-				else
-					changeWeather(nextWeather, vanillaDefaults)
-				end
+		elseif not weatherColorsMatch(candidate, replacement.colors) then
+			-- Reassert only the colours here. Calling changeWeather() would
+			-- restart the weather transition unnecessarily.
+			mwse.log("[TamrielData Weather] Reapplying custom colours for %s in %s.", candidate.name, extCell.region.id)
+			changeWeatherColors(candidate, replacement.colors)
+
+			local WtC = tes3.worldController.weatherController
+			if WtC and tes3.player then
+				WtC:updateVisuals()
 			end
 		end
+	else
+		-- Outside a custom-weather area, restore only if this script
+		-- previously changed this particular weather.
+		restoreWeather(candidate)
 	end
 end
 
